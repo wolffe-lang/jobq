@@ -19,6 +19,14 @@ use std.fs
 use std.process
 use std.time
 
+/// jobq's version; CHANGELOG.md's newest section names the same one.
+const VERSION: str = "0.1.0"
+
+/// The wolf this version was tested with, the one wolf-toolchain.toml pins. wolf cannot
+/// embed the compiler's own version at build time, so --version says "tested with";
+/// test.sh's V1 row checks it against the wolf the rows run with and against the pin.
+const WOLF_VERSION: str = "0.2.40"
+
 /// Print usage and exit 0.
 fn usage() -> !int {
     print("Usage: jobq <command> [options]")
@@ -576,7 +584,7 @@ fn main() -> !int {
         return 2
     }
     if args[0] == "--version" {
-        print("jobq 0.1.0 (built with wolf 0.2.34)")
+        print("jobq {VERSION} (tested with wolf {WOLF_VERSION})")
         return 0
     }
     if args[0] == "--help" {
