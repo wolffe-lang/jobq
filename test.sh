@@ -28,14 +28,20 @@ cleanup() {
 
 cleanup
 
-# V1: --version prints the version line and exits 0
+# V1: --version prints exactly `jobq VERSION (tested with wolf W)` and exits 0: VERSION is the
+# CHANGELOG's newest version, and W is the wolf these rows run with, which must be the wolf
+# wolf-toolchain.toml pins
 echo "=== V1: --version ==="
-VERSION_OUTPUT=$("$JOBQ" --version 2>&1)
-VERSION_EXIT=$?
-if [ "$VERSION_EXIT" -eq 0 ] && echo "$VERSION_OUTPUT" | grep -q "jobq 0.1.0"; then
+WANT_VERSION=$(sed -n 's/^## \([0-9][0-9.]*\) .*/\1/p' "$BUILDDIR/CHANGELOG.md" | head -n 1)
+RUN_WOLF=$(wolf --version 2>/dev/null | awk 'NR == 1 {print $2}')
+PIN_WOLF=$(sed -n '/^\[wolf\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' "$BUILDDIR/wolf-toolchain.toml" | head -n 1)
+WANT="jobq $WANT_VERSION (tested with wolf $RUN_WOLF)"
+VERSION_EXIT=0
+VERSION_OUTPUT=$("$JOBQ" --version 2>&1) || VERSION_EXIT=$?
+if [ "$VERSION_EXIT" -eq 0 ] && [ "$VERSION_OUTPUT" = "$WANT" ] && [ "$RUN_WOLF" = "$PIN_WOLF" ]; then
     pass "V1"
 else
-    fail "V1: exit=$VERSION_EXIT output=$VERSION_OUTPUT"
+    fail "V1: exit=$VERSION_EXIT output=[$VERSION_OUTPUT] want=[$WANT]; the rows run wolf $RUN_WOLF, the pin is wolf $PIN_WOLF"
 fi
 
 # A1: --help exits 0
