@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `--version` prints `jobq 0.1.0 (tested with wolf 0.2.40)`: wolf cannot embed the compiler's own version, so it
+  names the wolf the rows were run with, which is the one `wolf-toolchain.toml` pins. It said `built with wolf 0.2.34`
+  after the pin had moved. test.sh's V1 row now compares the whole line, and checks that the rows run the pinned wolf.
+
 ## 0.1.0 (2026-10-27)
 
 A durable job queue in a directory, written in wolf. Add commands, run them with N concurrent

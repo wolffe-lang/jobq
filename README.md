@@ -15,7 +15,7 @@ across processes, each job exactly once, leases renewed while a job runs. Tested
 wolf build main.lu -o jobq
 ```
 
-Requires wolf 0.2.34 (https://github.com/wolffe-lang/wolf-lang).
+Tested with wolf 0.2.40 (https://github.com/wolffe-lang/wolf-lang), the version `wolf-toolchain.toml` pins; `jobq --version` names it.
 
 ## Usage
 
