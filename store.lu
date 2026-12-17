@@ -356,6 +356,16 @@ fn claim_locked(dir: str, name: str) -> bool ! record_err {
     true
 }
 
+fn terminal_destination(status: str) -> str {
+    if status == "ok" {
+        return "done"
+    }
+    if status == "failed" || status == "lease-expired" || status == "killed" {
+        return "failed"
+    }
+    ""
+}
+
 /// Reclaim expired leases from running/. Moves expired jobs back to queue/
 /// with tries incremented. If tries >= max_tries, moves to failed/ with
 /// status=lease-expired. Returns the number of jobs reclaimed.
@@ -371,6 +381,18 @@ pub fn reclaim_expired(dir: str, max_tries: int) -> int ! record_err {
             parse => { continue },
             utf8 => { continue },
             _ => { return Record(path, "{e}") },
+        }
+        let terminal = terminal_destination(job.status)
+        if terminal != "" {
+            let dest = dir + "/" + terminal + "/" + name
+            let taken = path_present(dest) else |QueueError(msg)| { return Record(dest, msg) }
+            if taken {
+                return Record(dest, "destination exists")
+            }
+            // Completion is already recorded. Finish the move, not the command.
+            rename_atomic(path, dest) else |QueueError(msg)| { return Record(dest, msg) }
+            count = count + 1
+            continue
         }
         if job.lease > 0 && now > job.lease {
             // Lease expired
