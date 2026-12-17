@@ -301,17 +301,17 @@ fn cmd_add_file(dir: str, file: str) -> !int {
 struct RunningChild {
     slot: int,
     name: str,
-    owner: str,
+    log_path: str,
 }
 
 /// A launch failure counts as a job failure only if it was recorded.
-fn fail_job(dir: str, name: str, owner: str, take log_f: fs.File, log_path: str, code: int) -> int {
+fn fail_job(dir: str, name: str, take log_f: fs.File, log_path: str, code: int) -> int {
     var storage_failed = false
     fs.close(take log_f) else |e| {
         eprint("jobq: close log: {log_path}: {e}")
         storage_failed = true
     }
-    finish_locked(dir, name, owner, "failed", code, time.unix_ms()) else |e| {
+    finish_job(dir, name, "failed", code, time.unix_ms()) else |e| {
         match e {
             Record(path, reason) => { eprint("jobq: finish failed start: {path}: {reason}") },
         }
@@ -323,27 +323,26 @@ fn fail_job(dir: str, name: str, owner: str, take log_f: fs.File, log_path: str,
 /// Start one job: the job is already claimed (name is in running/).
 /// Spawn with start(), append the RunningChild to the list.
 /// Returns 0 if started, 1 for a recorded launch failure, 2 for a queue failure.
-fn start_one_job(dir: str, name: str, owner: str, mut out: List[RunningChild]) -> int {
-    let f = record_lock(dir) else |Record(path, msg)| {
-        eprint("jobq: start job: {path}: {msg}")
-        return 2
-    }
-    let status = start_locked(dir, name, owner, mut out)
-    release_record_lock(take f, dir) else |Record(path, msg)| {
-        eprint("jobq: start job: {path}: {msg}")
-        return 2
-    }
-    status
-}
-
-fn start_locked(dir: str, name: str, owner: str, mut out: List[RunningChild]) -> int {
+fn start_one_job(
+    dir: str,
+    name: str,
+    lease: int,
+    worker_id: int,
+    mut out: List[RunningChild],
+) -> int {
+    // Read the job
     let job_path = dir + "/running/" + name
-    let job = owned_running_job(job_path, owner) else |Record(path, msg)| {
-        eprint("jobq: start job: {path}: {msg}")
+    let job = read_job(job_path) else |e| {
+        eprint("jobq: read claimed job: {job_path}: {e}")
         return 2
     }
-    if job.lease <= time.unix_ms() {
-        eprint("jobq: start job: {job_path}: lease expired before start")
+    // Update with runner info
+    let now = time.unix_ms()
+    let lease_ms = now + lease * 1000
+    update_job(dir, name, "worker-{worker_id}", lease_ms, now) else |e| {
+        match e {
+            Record(path, reason) => { eprint("jobq: update lease: {path}: {reason}") },
+        }
         return 2
     }
     // Build the command
@@ -364,14 +363,14 @@ fn start_locked(dir: str, name: str, owner: str, mut out: List[RunningChild]) ->
     process.set_stderr(mut cmd, log_f)
     // Start the command (non-blocking)
     var child = process.start(cmd) else |e| match e {
-        not_found => { return fail_job(dir, name, owner, take log_f, log_path, 127) },
-        denied => { return fail_job(dir, name, owner, take log_f, log_path, 126) },
-        io => { return fail_job(dir, name, owner, take log_f, log_path, 1) },
-        invalid => { return fail_job(dir, name, owner, take log_f, log_path, 1) },
-        unsupported => { return fail_job(dir, name, owner, take log_f, log_path, 1) },
+        not_found => { return fail_job(dir, name, take log_f, log_path, 127) },
+        denied => { return fail_job(dir, name, take log_f, log_path, 126) },
+        io => { return fail_job(dir, name, take log_f, log_path, 1) },
+        invalid => { return fail_job(dir, name, take log_f, log_path, 1) },
+        unsupported => { return fail_job(dir, name, take log_f, log_path, 1) },
     }
     // Close the log file - the child has its own reference
-    (mut out).push(RunningChild { slot: child.slot, name: name, owner: owner })
+    (mut out).push(RunningChild { slot: child.slot, name: name, log_path: log_path })
     fs.close(take log_f) else |e| {
         eprint("jobq: close log: {log_path}: {e}")
         return 2
@@ -380,10 +379,10 @@ fn start_locked(dir: str, name: str, owner: str, mut out: List[RunningChild]) ->
 }
 
 /// Finish one job: write final fields, move to done/ or failed/.
-fn finish_one_job(dir: str, name: str, owner: str, exit: int) -> int {
+fn finish_one_job(dir: str, name: str, exit: int) -> int {
     let ended_ms = time.unix_ms()
     let status = if exit == 0 { "ok" } else { "failed" }
-    finish_job(dir, name, owner, status, exit, ended_ms) else |e| {
+    finish_job(dir, name, status, exit, ended_ms) else |e| {
         match e {
             Record(path, reason) => { eprint("jobq: finish job: {path}: {reason}") },
         }
@@ -397,10 +396,6 @@ fn finish_one_job(dir: str, name: str, owner: str, exit: int) -> int {
 fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: bool) -> !int {
     if !queue_check(dir) {
         print("jobq: " + dir + ": not a queue")
-        return 2
-    }
-    if jobs < 1 || lease < 1 || max_tries < 1 || lease > (MAX_ID - time.unix_ms()) / 1000 {
-        eprint("jobq: worker count, lease and try limit must be positive and in range")
         return 2
     }
     // --once: run exactly one job and exit
@@ -445,9 +440,7 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
             let name = pending_names[0]
             pending_names[0] = pending_names[pending_names.len - 1]
             (mut pending_names).pop() else |_| { "" }
-            let owner = "{env.pid()}-{time.unix_ms()}-{worker_id}"
-            worker_id = worker_id + 1
-            let claimed = claim_listed_job(dir, name, owner, lease) else |e| {
+            let claimed = claim_listed_job(dir, name) else |e| {
                 match e {
                     Record(path, reason) => { eprint("jobq: claim job: {path}: {reason}") },
                 }
@@ -457,13 +450,14 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
             if !claimed {
                 continue
             }
-            let status = start_one_job(dir, name, owner, mut running)
+            let status = start_one_job(dir, name, lease, worker_id, mut running)
             if status > result {
                 result = status
             }
             if status == 1 {
                 count = count + 1
             }
+            worker_id = worker_id + 1
             once_done = once
         }
         if running.len == 0 && (pending_names.len == 0 || once_done || result == 2) {
@@ -476,7 +470,7 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
             var i = 0
             while i < running.len {
                 let new_lease = now + lease * 1000
-                renew_lease(dir, running[i].name, running[i].owner, new_lease) else |e| {
+                renew_lease(dir, running[i].name, new_lease) else |e| {
                     match e {
                         Record(path, reason) => { eprint("jobq: renew lease: {path}: {reason}") },
                     }
@@ -514,13 +508,12 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
                 }
                 // Extract the name before the swap
                 let rc_name = running[found].name
-                let rc_owner = running[found].owner
                 // Swap with last to remove
                 running[found] = running[running.len - 1]
                 // Pop the last element
-                (mut running).pop() else |_| { RunningChild { slot: -1, name: "", owner: "" } }
+                (mut running).pop() else |_| { RunningChild { slot: -1, name: "", log_path: "" } }
                 // Finish the job
-                let finished = finish_one_job(dir, rc_name, rc_owner, exit)
+                let finished = finish_one_job(dir, rc_name, exit)
                 if finished > result {
                     result = finished
                 }

@@ -314,205 +314,118 @@ fn split_quoted(line: str) -> List[str] {
     result
 }
 
-fn record_lock(dir: str) -> fs.File ! record_err {
-    acquire_queue_lock(dir) else |QueueError(msg)| { return Record(dir + LOCK_NAME, msg) }
-}
-
-fn release_record_lock(take f: fs.File, dir: str) -> () ! record_err {
-    var held = f
-    fs.unlock(mut held) else |e| {
-        fs.close(take held) else |_| {}
-        return Record(dir + LOCK_NAME, "{e}")
-    }
-    close_queue_lock(take held, dir) else |QueueError(msg)| { return Record(dir + LOCK_NAME, msg) }
-}
-
-/// Replace a record atomically. Only one writer may use the staging name.
-fn replace_record(dir: str, path: str, job: Job) -> () ! record_err {
-    let stage = dir + "/.run.record.tmp"
-    write_stage(stage, render_job(job)) else |QueueError(msg)| { return Record(path, msg) }
-    rename_atomic(stage, path) else |QueueError(msg)| { return Record(path, msg) }
-}
-
-fn move_record(from: str, to: str) -> () ! record_err {
-    let taken = path_present(to) else |QueueError(msg)| { return Record(to, msg) }
-    if taken {
-        return Record(to, "destination exists")
-    }
-    rename_atomic(from, to) else |QueueError(msg)| { return Record(to, msg) }
-}
-
-fn terminal_destination(status: str) -> str {
-    if status == "ok" {
-        return "done"
-    }
-    if status == "failed" || status == "lease-expired" || status == "killed" {
-        return "failed"
-    }
-    ""
-}
-
 /// Claim the first available job, leaving malformed records in place.
 pub fn claim_job(dir: str) -> str ! record_err {
     let pending = pending_path(dir)
     let names = fs.read_dir(pending) else |e| { return Record(pending, "{e}") }
     for name in names {
-        if claim_listed_job(dir, name, "claim", 30)? {
+        if claim_listed_job(dir, name)? {
             return name
         }
     }
     ""
 }
 
-/// Claim one available job with a complete lease and owner before publishing it.
-pub fn claim_listed_job(dir: str, name: str, owner: str, lease: int) -> bool ! record_err {
-    let f = record_lock(dir)?
-    let claimed = claim_locked(dir, name, owner, lease) else |Record(path, msg)| {
-        release_record_lock(take f, dir) else |_| {}
+/// Claim one pre-listed job. A competing runner may have moved it first.
+pub fn claim_listed_job(dir: str, name: str) -> bool ! record_err {
+    let f = acquire_queue_lock(dir) else |QueueError(msg)| { return Record(dir + LOCK_NAME, msg) }
+    let claimed = claim_locked(dir, name) else |Record(path, msg)| {
+        close_queue_lock(take f, dir) else |_| {}
         return Record(path, msg)
     }
-    release_record_lock(take f, dir)?
+    close_queue_lock(take f, dir) else |QueueError(msg)| { return Record(dir + LOCK_NAME, msg) }
     claimed
 }
 
-fn claim_locked(dir: str, name: str, owner: str, lease: int) -> bool ! record_err {
-    let from = pending_path(dir) + "/" + name
+fn claim_locked(dir: str, name: str) -> bool ! record_err {
+    let from = dir + "/" + PENDING + "/" + name
     let to = dir + "/running/" + name
-    var job = read_job(from) else |e| match e {
+    let _ = read_job(from) else |e| match e {
         parse => { eprint("jobq: queue/" + name + ": malformed (line 1)"); return false },
         utf8 => { eprint("jobq: queue/" + name + ": not UTF-8"); return false },
         not_found => { return false },
         _ => { return Record(from, "{e}") },
     }
-    // A stamp left in pending by a stopped claimant is inert until the rename.
-    let now = time.unix_ms()
-    job.runner = owner
-    job.lease = now + lease * 1000
-    job.started = now
-    job.status = ""
-    job.ended = 0
-    job.exit = 0
-    replace_record(dir, from, job)?
-    move_record(from, to)?
+    fs.move_file(from, to) else |e| match e {
+        not_found => {
+            let _ = fs.stat(dir + "/running") else |err| { return Record(to, "{err}") }
+            return false
+        },
+        _ => { return Record(to, "{e}") },
+    }
     true
 }
 
-fn needs_recovery(job: Job, now: int) -> bool {
-    job.status != "" || job.lease <= now
-}
-
-/// Recover expired leases and interrupted moves without replaying terminal work.
+/// Reclaim expired leases from running/. Moves expired jobs back to queue/
+/// with tries incremented. If tries >= max_tries, moves to failed/ with
+/// status=lease-expired. Returns the number of jobs reclaimed.
 pub fn reclaim_expired(dir: str, max_tries: int) -> int ! record_err {
     let running = dir + "/running"
     let names = fs.read_dir(running) else |e| { return Record(running, "{e}") }
     var count = 0
     let now = time.unix_ms()
     for name in names {
-        let path = running + "/" + name
-        let job = read_job(path) else |e| match e {
+        let path = dir + "/running/" + name
+        var job = read_job(path) else |e| match e {
             not_found => { continue },
-            _ => { return Record(path, "cannot recover running record: {e}") },
+            parse => { continue },
+            utf8 => { continue },
+            _ => { return Record(path, "{e}") },
         }
-        if !needs_recovery(job, now) {
-            continue
-        }
-        let f = record_lock(dir)?
-        let moved = recover_locked(dir, name, max_tries, now) else |Record(path, msg)| {
-            release_record_lock(take f, dir) else |_| {}
-            return Record(path, msg)
-        }
-        release_record_lock(take f, dir)?
-        if moved {
+        if job.lease > 0 && now > job.lease {
+            // Lease expired
+            let new_tries = job.tries + 1
+            if new_tries >= max_tries {
+                // Move to failed/ with lease-expired status
+                job.tries = new_tries
+                job.status = "lease-expired"
+                job.ended = now
+                let to = dir + "/failed/" + name
+                fs.write_text(to, render_job(job)) else |e| { return Record(to, "{e}") }
+                fs.remove(path) else |e| match e {
+                    not_found => {},
+                    _ => { return Record(path, "{e}") },
+                }
+            } else {
+                // Move back to queue/ with incremented tries
+                job.tries = new_tries
+                job.runner = ""
+                job.lease = 0
+                job.started = 0
+                let to = dir + "/" + PENDING + "/" + name
+                fs.write_text(to, render_job(job)) else |e| { return Record(to, "{e}") }
+                fs.remove(path) else |e| match e {
+                    not_found => {},
+                    _ => { return Record(path, "{e}") },
+                }
+            }
             count = count + 1
         }
     }
     count
 }
 
-fn recover_locked(dir: str, name: str, max_tries: int, now: int) -> bool ! record_err {
+/// Rewrite a job file in running/ with updated fields.
+pub fn update_job(dir: str, name: str, runner: str, lease: int, started: int) -> () ! record_err {
     let path = dir + "/running/" + name
-    // Another runner may have renewed, recovered, or completed it before the lock.
-    var job = read_job(path) else |e| match e {
-        not_found => { return false },
-        _ => { return Record(path, "cannot recover running record: {e}") },
-    }
-    if !needs_recovery(job, now) {
-        return false
-    }
-    let terminal = terminal_destination(job.status)
-    if terminal != "" {
-        move_record(path, dir + "/" + terminal + "/" + name)?
-        return true
-    }
-    if job.status == "retry-pending" {
-        move_record(path, pending_path(dir) + "/" + name)?
-        return true
-    }
-    if job.status != "" {
-        return Record(path, "unknown running status: {job.status}")
-    }
-    // Save the intent before moving. Recovery after this replacement must
-    // complete the move without incrementing tries a second time.
-    if job.tries < MAX_ID {
-        job.tries = job.tries + 1
-    }
-    if job.tries >= max_tries {
-        job.status = "lease-expired"
-        job.ended = now
-        replace_record(dir, path, job)?
-        move_record(path, dir + "/failed/" + name)?
-    } else {
-        job.status = "retry-pending"
-        job.runner = ""
-        job.lease = 0
-        job.started = 0
-        replace_record(dir, path, job)?
-        move_record(path, pending_path(dir) + "/" + name)?
-    }
-    true
+    var job = read_job(path) else |e| { return Record(path, "{e}") }
+    job.runner = runner
+    job.lease = lease
+    job.started = started
+    fs.write_text(path, render_job(job)) else |e| { return Record(path, "{e}") }
 }
 
-fn owned_running_job(path: str, owner: str) -> Job ! record_err {
-    let job = read_job(path) else |e| { return Record(path, "{e}") }
-    if job.runner != owner || job.status != "" {
-        return Record(path, "runner no longer owns the lease")
-    }
-    job
-}
-
-fn finish_locked(
-    dir: str,
-    name: str,
-    owner: str,
-    status: str,
-    exit: int,
-    ended: int,
-) -> () ! record_err {
+/// Finish a job: write final fields and move to done/ or failed/.
+pub fn finish_job(dir: str, name: str, status: str, exit: int, ended: int) -> () ! record_err {
     let path = dir + "/running/" + name
-    var job = owned_running_job(path, owner)?
+    var job = read_job(path) else |e| { return Record(path, "{e}") }
     job.status = status
     job.exit = exit
     job.ended = ended
-    replace_record(dir, path, job)?
-    let dest = terminal_destination(status)
-    move_record(path, dir + "/" + dest + "/" + name)?
-}
-
-/// Record the result only for the owner of this claim, then publish its terminal state.
-pub fn finish_job(
-    dir: str,
-    name: str,
-    owner: str,
-    status: str,
-    exit: int,
-    ended: int,
-) -> () ! record_err {
-    let f = record_lock(dir)?
-    finish_locked(dir, name, owner, status, exit, ended) else |Record(path, msg)| {
-        release_record_lock(take f, dir) else |_| {}
-        return Record(path, msg)
-    }
-    release_record_lock(take f, dir)?
+    fs.write_text(path, render_job(job)) else |e| { return Record(path, "{e}") }
+    let dest = if status == "ok" { "done" } else { "failed" }
+    let to = dir + "/" + dest + "/" + name
+    fs.move_file(path, to) else |e| { return Record(to, "{e}") }
 }
 
 /// Write output to a job's log file.
@@ -527,21 +440,12 @@ pub fn append_log(dir: str, id: str, text: str) -> () ! fs_err {
     fs.append_text(path, text)?
 }
 
-/// Renew only this runner's own claim.
-pub fn renew_lease(dir: str, name: str, owner: str, new_lease: int) -> () ! record_err {
-    let f = record_lock(dir)?
-    renew_locked(dir, name, owner, new_lease) else |Record(path, msg)| {
-        release_record_lock(take f, dir) else |_| {}
-        return Record(path, msg)
-    }
-    release_record_lock(take f, dir)?
-}
-
-fn renew_locked(dir: str, name: str, owner: str, new_lease: int) -> () ! record_err {
+/// Renew a job's lease by rewriting the file with a new expiry.
+pub fn renew_lease(dir: str, name: str, new_lease: int) -> () ! record_err {
     let path = dir + "/running/" + name
-    var job = owned_running_job(path, owner)?
+    var job = read_job(path) else |e| { return Record(path, "{e}") }
     job.lease = new_lease
-    replace_record(dir, path, job)?
+    fs.write_text(path, render_job(job)) else |e| { return Record(path, "{e}") }
 }
 
 /// Move a failed job back to the queue with tries reset.
