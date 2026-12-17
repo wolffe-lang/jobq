@@ -291,30 +291,47 @@ struct RunningChild {
     log_path: str,
 }
 
-/// Finish a failed job: close log, write final fields, move to failed/.
-fn fail_job(dir: str, name: str, take log_f: fs.File, code: int) -> () {
-    fs.close(take log_f) else |_| {}
-    let ended = time.unix_ms()
-    finish_job(dir, name, "failed", code, ended) else |_| {}
+/// A launch failure counts as a job failure only if it was recorded.
+fn fail_job(dir: str, name: str, take log_f: fs.File, log_path: str, code: int) -> int {
+    var storage_failed = false
+    fs.close(take log_f) else |e| {
+        eprint("jobq: close log: {log_path}: {e}")
+        storage_failed = true
+    }
+    finish_job(dir, name, "failed", code, time.unix_ms()) else |e| {
+        match e {
+            Record(path, reason) => { eprint("jobq: finish failed start: {path}: {reason}") },
+        }
+        return 2
+    }
+    if storage_failed { 2 } else { 1 }
 }
 
 /// Start one job: the job is already claimed (name is in running/).
 /// Spawn with start(), append the RunningChild to the list.
-/// Returns true on success, false on failure (job is finished with an error).
+/// Returns 0 if started, 1 for a recorded launch failure, 2 for a queue failure.
 fn start_one_job(
     dir: str,
     name: str,
     lease: int,
     worker_id: int,
     mut out: List[RunningChild],
-) -> bool {
+) -> int {
     // Read the job
     let job_path = dir + "/running/" + name
-    let job = read_job(job_path) else |_| { return false }
+    let job = read_job(job_path) else |e| {
+        eprint("jobq: read claimed job: {job_path}: {e}")
+        return 2
+    }
     // Update with runner info
     let now = time.unix_ms()
     let lease_ms = now + lease * 1000
-    update_job(dir, name, "worker-{worker_id}", lease_ms, now) else |_| { return false }
+    update_job(dir, name, "worker-{worker_id}", lease_ms, now) else |e| {
+        match e {
+            Record(path, reason) => { eprint("jobq: update lease: {path}: {reason}") },
+        }
+        return 2
+    }
     // Build the command
     var cmd = process.command(job.cmd[0])
     var i = 1
@@ -324,30 +341,41 @@ fn start_one_job(
     }
     // Create log file
     let log_path = dir + "/log/" + job.id + ".log"
-    var log_f = fs.create(log_path) else |_| { return false }
+    var log_f = fs.create(log_path) else |e| {
+        eprint("jobq: open log: {log_path}: {e}")
+        return 2
+    }
     // Set stdout and stderr to the log file
     process.set_stdout(mut cmd, log_f)
     process.set_stderr(mut cmd, log_f)
     // Start the command (non-blocking)
     var child = process.start(cmd) else |e| match e {
-        not_found => { fail_job(dir, name, take log_f, 127); return false },
-        denied => { fail_job(dir, name, take log_f, 126); return false },
-        io => { fail_job(dir, name, take log_f, 1); return false },
-        invalid => { fail_job(dir, name, take log_f, 1); return false },
-        unsupported => { fail_job(dir, name, take log_f, 1); return false },
+        not_found => { return fail_job(dir, name, take log_f, log_path, 127) },
+        denied => { return fail_job(dir, name, take log_f, log_path, 126) },
+        io => { return fail_job(dir, name, take log_f, log_path, 1) },
+        invalid => { return fail_job(dir, name, take log_f, log_path, 1) },
+        unsupported => { return fail_job(dir, name, take log_f, log_path, 1) },
     }
     // Close the log file - the child has its own reference
-    fs.close(take log_f) else |_| {}
     (mut out).push(RunningChild { slot: child.slot, name: name, log_path: log_path })
-    true
+    fs.close(take log_f) else |e| {
+        eprint("jobq: close log: {log_path}: {e}")
+        return 2
+    }
+    0
 }
 
 /// Finish one job: write final fields, move to done/ or failed/.
-fn finish_one_job(dir: str, name: str, exit: int) -> bool {
+fn finish_one_job(dir: str, name: str, exit: int) -> int {
     let ended_ms = time.unix_ms()
     let status = if exit == 0 { "ok" } else { "failed" }
-    finish_job(dir, name, status, exit, ended_ms) else |_| { return false }
-    exit != 0
+    finish_job(dir, name, status, exit, ended_ms) else |e| {
+        match e {
+            Record(path, reason) => { eprint("jobq: finish job: {path}: {reason}") },
+        }
+        return 2
+    }
+    if exit == 0 { 0 } else { 1 }
 }
 
 /// Run jobs with N workers, with lease renewal via poll loop.
@@ -363,7 +391,7 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
         max_jobs = 1
     }
     var once_done = false
-    var any_failed = false
+    var result = 0
     var count = 0
     var worker_id = 0
     var running = List[RunningChild]()
@@ -376,55 +404,50 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
     var pending_names = List[str]()
 
     while true {
-        // Reclaim expired leases before claiming
-        let _ = reclaim_expired(dir, max_tries) else 0
-
-        // Refill the pending list if empty
-        if pending_names.len == 0 {
-            pending_names = fs.read_dir(dir + "/queue") else List[str]()
-            read_dir_calls = read_dir_calls + 1
+        // Stop claiming on an I/O failure, but still drain children we started.
+        if result < 2 && !once_done {
+            let _ = reclaim_expired(dir, max_tries) else |e| {
+                match e {
+                    Record(path, reason) => { eprint("jobq: reclaim lease: {path}: {reason}") },
+                }
+                result = 2
+                0
+            }
+            if pending_names.len == 0 && running.len < max_jobs && result < 2 {
+                let path = dir + "/queue"
+                pending_names = fs.read_dir(path) else |e| {
+                    eprint("jobq: list queue: {path}: {e}")
+                    result = 2
+                    List[str]()
+                }
+                read_dir_calls = read_dir_calls + 1
+            }
         }
-
-        // Claim more jobs if we have capacity
-        while running.len < max_jobs && pending_names.len > 0 {
-            let name = claim_job_from(pending_names, dir) else |e| match e {
-                parse => {
-                    // Remove from pending list
-                    pending_names[0] = pending_names[pending_names.len - 1]
-                    (mut pending_names).pop() else |_| { "" }
-                    continue
-                },
-                not_found => { break },
-                denied => {
-                    print("jobq: cannot claim job")
-                    return 2
-                },
-                io => { break },
-            }
-            if name.len == 0 {
-                // Remove from pending list
-                pending_names[0] = pending_names[pending_names.len - 1]
-                (mut pending_names).pop() else |_| { "" }
-                continue
-            }
-            // Remove claimed name from pending list
+        while result < 2 && !once_done && running.len < max_jobs && pending_names.len > 0 {
+            let name = pending_names[0]
             pending_names[0] = pending_names[pending_names.len - 1]
             (mut pending_names).pop() else |_| { "" }
-            // Start the job
-            if !start_one_job(dir, name, lease, worker_id, mut running) {
-                count = count + 1
-                worker_id = worker_id + 1
+            let claimed = claim_listed_job(dir, name) else |e| {
+                match e {
+                    Record(path, reason) => { eprint("jobq: claim job: {path}: {reason}") },
+                }
+                result = 2
+                false
+            }
+            if !claimed {
                 continue
             }
+            let status = start_one_job(dir, name, lease, worker_id, mut running)
+            if status > result {
+                result = status
+            }
+            if status == 1 {
+                count = count + 1
+            }
             worker_id = worker_id + 1
+            once_done = once
         }
-
-        // If nothing is running and nothing to claim, we're done
-        if running.len == 0 && pending_names.len == 0 {
-            break
-        }
-        // If --once and a job completed, we're done
-        if once_done {
+        if running.len == 0 && (pending_names.len == 0 || once_done || result == 2) {
             break
         }
 
@@ -434,14 +457,22 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
             var i = 0
             while i < running.len {
                 let new_lease = now + lease * 1000
-                renew_lease(dir, running[i].name, new_lease) else |_| {}
+                renew_lease(dir, running[i].name, new_lease) else |e| {
+                    match e {
+                        Record(path, reason) => { eprint("jobq: renew lease: {path}: {reason}") },
+                    }
+                    result = 2
+                }
                 i = i + 1
             }
             last_renewal = now
         }
 
         // Poll for ended children
-        var change = process.poll() else |_| { break }
+        var change = process.poll() else |e| {
+            eprint("jobq: poll children: {e}")
+            return 2
+        }
         if change.changed {
             // Find the matching child in our list by slot
             var found = -1
@@ -469,14 +500,11 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
                 // Pop the last element
                 (mut running).pop() else |_| { RunningChild { slot: -1, name: "", log_path: "" } }
                 // Finish the job
-                let failed = finish_one_job(dir, rc_name, exit)
-                if failed {
-                    any_failed = true
+                let finished = finish_one_job(dir, rc_name, exit)
+                if finished > result {
+                    result = finished
                 }
                 count = count + 1
-                if once {
-                    once_done = true
-                }
             }
         } else {
             // No child changed; sleep briefly before polling again
@@ -484,16 +512,16 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
         }
     }
 
+    if result == 2 {
+        return 2
+    }
     if count == 0 {
         print("jobq: no jobs to run")
         return 0
     }
     print("jobq: ran {count} jobs")
     eprint("read_dir calls: {read_dir_calls}")
-    if any_failed {
-        return 1
-    }
-    0
+    result
 }
 
 /// List jobs.
