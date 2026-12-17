@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import tempfile
 import threading
 
 
@@ -115,9 +116,11 @@ def running_legacy(cli, root, env, _binary):
     entry = q / "running" / "000001-1.job"
     entry.write_text('id=1\ncmd=["/bin/echo", "old"]\ntries=0\n')
     p = cli("add", "--dir", q, "--", "/bin/echo", "new")
-    assert p.returncode == 2 and b"running" in p.stderr.lower(), p
-    migration = cli("migrate", q)
+    assert p.returncode == 2 and b"jobq migrate" in p.stderr, p
+    dest = root / "dest"
+    migration = cli("migrate", q, dest)
     assert migration.returncode == 2 and b"running" in migration.stderr.lower(), migration
+    assert not dest.exists()
     assert entry.exists() and not list((q / "queue").iterdir())
 
 
@@ -126,23 +129,28 @@ def private(cli, root, _env, _binary):
     ok(cli("init", q))
     ok(cli("add", "--dir", q, "--", "/bin/echo", "private"))
     assert stat.S_IMODE(q.stat().st_mode) == 0o700, q
-    for path in (q / ".add.lock", q / ".add.high-water", q / "queue",
+    assert not (q / "queue").exists()
+    for path in (q / ".add.lock", q / ".add.high-water",
                  next(pending(q).glob("*.job"))):
         assert path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o600, path
 
 
 
-def old_marker(_cli, root, env, _binary):
-    q = root / "q"
-    q.mkdir()
-    (q / "queue").write_text("jobq queue v2\n")
+def old_refusal(_cli, root, env, _binary):
     old = Path(env["JOBQ_OLD_BINARY"])
-    result = subprocess.run([old, "add", "--dir", q, "--", "/bin/echo", "old"], cwd=root,
+    q = root / "former"
+    direct = subprocess.run([old, "add", "--dir", q, "--", "/bin/echo", "old"], cwd=root,
                             env=env, capture_output=True, timeout=30)
-    assert result.returncode != 0 and not result.stdout.strip().isdigit(), result
+    assert direct.returncode == 2 and direct.stdout == b"jobq: cannot create job\n", direct
+    batch = root / "batch"
+    batch.write_text("/bin/echo old\n")
+    result = subprocess.run([old, "add", "--dir", q, "-f", batch], cwd=root,
+                            env=env, capture_output=True, timeout=30)
+    assert result.returncode == 0 and result.stdout == b"jobq: added 0 jobs\n", result
+    assert not q.exists()
 
 
-def migrate_at(cli, root, env, cut):
+def legacy(root, env):
     q = root / "q"
     old = Path(env["JOBQ_OLD_BINARY"])
     for args in [("init", q), *(("add", "--dir", q, "--", "/bin/echo", token)
@@ -150,23 +158,57 @@ def migrate_at(cli, root, env, cut):
         subprocess.run([old, *args], cwd=root, env=env, capture_output=True, check=True, timeout=30)
     prior = {p.name: p.read_bytes() for p in (q / "queue").glob("*.job")}
     assert sorted(prior) == ["000001-1.job", "000002-2.job"], prior
+    return q, prior
+
+
+def migrate_at(cli, root, env, cut):
+    q, prior = legacy(root, env)
+    dest = root / "dest"
     if cut >= 1:
-        (q / "queue").rename(q / "queue-v2")
-    if cut == 2:
-        (q / ".add.migration.tmp").write_text("jobq queue v2\n")
-    if cut == 3:
-        (q / "queue").write_text("jobq queue v2\n")
-    if cut < 3:
+        (q / ".add.migration").write_text(f"{q}\n{dest}\n")
+    if cut >= 2:
+        q.rename(dest)
+    if cut >= 3:
+        (dest / "queue").rename(dest / "queue-v2")
+    if cut == 0:
         p = cli("add", "--dir", q, "--", "/bin/echo", "blocked")
         assert p.returncode == 2 and b"jobq migrate" in p.stderr, p
     for _ in range(2):
-        ok(cli("migrate", q))
-        assert (q / "queue").is_file()
-        assert {p.name: p.read_bytes() for p in pending(q).glob("*.job")} == prior
-    assert ok(cli("add", "--dir", q, "--", "/bin/echo", "new-third")).strip() == b"3"
-    ok(cli("run", "--dir", q))
-    logs = sorted(p.read_text().strip() for p in (q / "log").glob("*.log"))
+        report = ok(cli("migrate", q, dest))
+        assert b"added 0 jobs" in report and b"exit 0" in report, report
+        assert not q.exists() and not (dest / "queue").exists()
+        assert {p.name: p.read_bytes() for p in pending(dest).glob("*.job")} == prior
+    assert ok(cli("add", "--dir", dest, "--", "/bin/echo", "new-third")).strip() == b"3"
+    ok(cli("run", "--dir", dest))
+    logs = sorted(p.read_text().strip() for p in (dest / "log").glob("*.log"))
     assert logs == ["new-third", "old-first", "old-second"], logs
+
+
+def refuse_migration(cli, q, dest, prior, reason):
+    p = cli("migrate", q, dest)
+    assert p.returncode == 2 and reason in p.stderr.lower(), p
+    assert not (q / ".add.migration").exists()
+    assert not (q / "queue-v2").exists()
+    assert {p.name: p.read_bytes() for p in (q / "queue").glob("*.job")} == prior
+
+
+def destination_exists(cli, root, env, _binary):
+    q, prior = legacy(root, env)
+    dest = root / "dest"
+    dest.mkdir()
+    ino = dest.stat().st_ino
+    refuse_migration(cli, q, dest, prior, b"exists")
+    assert dest.stat().st_ino == ino and not list(dest.iterdir())
+
+
+def cross_device(cli, root, env, _binary):
+    q, prior = legacy(root, env)
+    shm = Path("/dev/shm")
+    assert shm.is_dir() and q.stat().st_dev != shm.stat().st_dev, "need a separate container tmpfs"
+    with tempfile.TemporaryDirectory(prefix="jobq-migration-", dir=shm) as tmp:
+        dest = Path(tmp) / "dest"
+        refuse_migration(cli, q, dest, prior, b"filesystem")
+        assert not dest.exists()
 
 
 def migrating(cut):
@@ -179,6 +221,7 @@ CASES = {"add-race": race, "add-crash-before-sync": before_sync,
          "add-crash-before-link": before_link, "add-crash-before-receipt": before_receipt,
          "add-refused-batch": refused_batch, "add-mixed-versions": mixed,
          "add-legacy-running": running_legacy, "add-private-record": private,
-         "add-old-refused-by-marker": old_marker,
-         "migrate-legacy": migrating(0), "migrate-after-rename": migrating(1),
-         "migrate-after-marker-stage": migrating(2), "migrate-after-marker": migrating(3)}
+         "add-old-refused-at-missing-root": old_refusal,
+         "migrate-legacy": migrating(0), "migrate-after-intent": migrating(1),
+         "migrate-after-root-move": migrating(2), "migrate-after-pending-move": migrating(3),
+         "migrate-existing-destination": destination_exists, "migrate-cross-filesystem": cross_device}
