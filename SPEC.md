@@ -9,7 +9,7 @@
 Every shop has a pile of commands to run: re-encode these files, rebuild these packages,
 hit these URLs. A queue in a directory needs no server: `jobq add -- cmd args` drops a
 file, `jobq run -j 4` works through them, and a second `jobq run` on another terminal
-(or another machine over NFS, with care) joins in. The hard part is *exactly once*: two
+joins in. The hard part is *exactly once*: two
 runners must never run the same job, a runner killed mid-job must not lose it forever,
 and a job that crashes must be recorded as such, not silently requeued.
 
@@ -19,7 +19,7 @@ mid-job and the job runs again after its lease expires, once.
 
 ### What this exercises
 
-Atomic file-system primitives (`create_new` as a lock, rename as a commit), process
+Atomic file-system primitives (advisory file locks, exclusive publication and rename), process
 spawning with captured output, leases and clock reads, a small on-disk schema, a status
 listing, and a racing test that must be deterministic in its outcome while
 nondeterministic in its interleaving.
@@ -28,27 +28,30 @@ nondeterministic in its interleaving.
 
 ## 2. Background & core concepts
 
-- **The queue** is a directory: `queue/` (pending jobs, one file each), `running/`
-  (claimed), `done/`, `failed/`, `log/` (each job's stdout+stderr), `jobq.lock` is not
-  used (no global lock).
+- **The queue** is a directory: `queue-v2/` (pending jobs, one file each), `running/`
+  (claimed), `done/`, `failed/`, `log/` (each job's stdout+stderr), and private `.add.*` state.
 - **A job file** `NNNNNN-<id>.job` holds lines `id=`, `cmd=` (the argv as a JSON array,
-  your own emitter/parser), `added=` (unix ms), `tries=`, and after claiming `runner=`,
+  the standard JSON codec), `added=` (unix ms), `tries=`, and after claiming `runner=`,
   `lease=` (unix ms until which the claim is valid), after completion `status=`,
   `started=`, `ended=`, `exit=`.
-- **Claiming:** a runner lists `queue/` sorted, and for each candidate attempts
-  `rename(queue/X, running/X)`; the rename is atomic within a filesystem and succeeds for
+- **Claiming:** a runner lists `queue-v2/`, and for each candidate attempts
+  `rename(queue-v2/X, running/X)`; the rename is atomic within a filesystem and succeeds for
   exactly one runner (the loser gets `not_found`). The winner rewrites the file with its
-  `runner=` and `lease=`. (Rename is the claim; `create_new` guards the id at `add` time.)
+  `runner=` and `lease=`. (The queue lock prevents a runner from claiming a record before it is synced.)
 - **Leases:** a runner renews its job's lease every `lease/3` while the command runs. A
   runner scanning `running/` may reclaim a job whose lease is in the past (the owner
-  died): it renames `running/X` to `queue/X` with `tries` incremented, and the job is
+  died): it renames `running/X` to `queue-v2/X` with `tries` incremented, and the job is
   retried up to `--max-tries` (default 3), after which it goes to `failed/` with
   `status=lease-expired`.
 - **Completion:** when the command ends, the runner writes `status=ok|failed`, `exit=`,
   `ended=` and renames the file to `done/` or `failed/`. Output goes to `log/<id>.log`.
-- **Ids:** `jobq add` takes the next sequence number from the highest existing file plus
-  one, and creates the job with `create_new` (the `exists` row means another `add` won
-  the number: retry with the next). The file name's sequence gives FIFO order.
+- **Ids:** `jobq add` advances and syncs a high-water number before it links a complete
+  record into `queue-v2/` without replacing any entry. The caller gets the ID only after
+  publication is synced. A reservation can leave a gap; it is never reused.
+- **Legacy queues:** `jobq migrate OLD NEW` moves a stopped legacy queue atomically to an
+  absent path on the same filesystem. It refuses records in `running/`, preserves IDs,
+  leaves `OLD` absent and can resume with the same arguments. Stop and remove old versions
+  before migration.
 
 ---
 
@@ -74,7 +77,7 @@ nondeterministic in its interleaving.
 - **FR-8** `jobq stats` prints counts per state and the mean and p95 of (ended − started)
   over done jobs.
 - **FR-9** A job file that is unreadable or malformed is reported and skipped (`jobq:
-  queue/X: malformed (line N)`), never crashes a runner.
+  queue-v2/X: malformed (line N)`), never crashes a runner.
 - **FR-10** Signals: a runner that receives TERM finishes its current jobs' bookkeeping
   (writes `status=killed`, exit absent, moves to `failed/`) if the std's signal surface
   allows catching TERM; if it does not at this pin, document it and rely on the lease
@@ -102,7 +105,7 @@ jobq --help
 ## 5. Architecture guidance (described, not prescribed)
 
 - `store.lu` — the layout, job file read/write (your own `key=value` lines plus a JSON
-  array for `cmd`), `next_id` with `create_new`, `claim` by rename, `release`, `finish`.
+  array for `cmd`), durable ID reservation, `claim` by rename, `release`, `finish`.
 - `runner.lu` — the worker loop: claim round, spawn via `std.process` (`command`,
   `push_arg`, `set_stdout`/`set_stderr` to a `fs.create` of the log; read
   `process.lu`'s header for the fd API), lease renewal (a renewal task or a check
@@ -149,13 +152,12 @@ wolf fmt --check *.lu
 
 1. `wolf build`, `wolf fmt --check`, `wolf test .` clean.
 2. `./test.sh` exits 0: R1 run three times in a row with no duplicate and no missing job.
-3. Every state transition is a rename or a `create_new`; no job file is ever rewritten in
-   place while another process could rename it (the rewrite happens after the claim, by
-   the claimant, in `running/`).
+3. Pending records are published complete and without overwrite. Active runners claim
+   records by rename and write their status and timing in `running/`.
 
 ## 8. Milestones
 
-1. **M1** `init`, `add` (with `create_new`), the job file format, `ls` (A1, A2).
+1. **M1** `init`, `add` (with durable ID reservation), the job file format, `ls` (A1, A2).
 2. **M2** a serial runner (`-j 1`): claim by rename, spawn, capture, finish (R0, F1).
 3. **M3** `-j N` inside one runner; leases renewed; `retry`, `stats` (S1).
 4. **M4** racing runners (R1), lease expiry (R2, R3), M1.

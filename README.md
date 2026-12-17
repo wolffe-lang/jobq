@@ -6,7 +6,7 @@
 # jobq
 
 A durable job queue in a directory, written in wolf: add commands, run them with N concurrent runners
-across processes, each job exactly once, leases renewed while a job runs. Tested by the rows of
+across processes, and renew their leases while they run. Tested by the rows of
 `test.sh` (27 rows: V1, A1–A2, R0–R5, F1, S1, M1, P1, T1, FR-12, L1–L10).
 
 ## Install
@@ -25,6 +25,7 @@ Usage: jobq <command> [options]
 
 Commands:
   init DIR                  Create the queue layout
+  migrate OLD NEW           Move an idle legacy queue to a new path
   add [--dir D] -- CMD...   Add a job (args after --)
   add [--dir D] -f FILE     Add one job per line of FILE
   run [--dir D] [-j N]      Run jobs with N workers
@@ -151,17 +152,38 @@ $ ./jobq ls --dir /tmp/myq --state failed
 `run` exits 1 if any command fails, including a command that cannot start. It exits 2
 with a diagnostic when it cannot read or update the queue, manage a log, or poll a child.
 
+## Upgrade a legacy queue
+
+Let all running jobs finish, then **stop and remove old versions** before migrating.
+Choose an unused path on the same filesystem and run the new version:
+
+```
+jobq migrate "$OLD" "$NEW"
+jobq stats --dir "$NEW"
+```
+
+The queue moves as a directory. The old path is left absent; existing jobs keep their
+IDs, contents and logs. An unrelated existing destination or a different filesystem
+is refused. Keep both paths under your control during the move; do not create the
+new path yourself. If interrupted, repeat the same `jobq migrate "$OLD" "$NEW"` command.
+It resumes a move it already started, not a different queue at the destination.
+
+Do not use old `add -f` to check whether a legacy path still works: with a readable
+batch file it prints **“added 0 jobs” and exits 0** even when it queues nothing.
+
 ## The queue on disk
 
 The queue is a directory with five subdirectories:
 
 ```
 DIR/
-  queue/     pending jobs
+  queue-v2/  pending jobs
   running/   claimed jobs (in progress)
   done/      completed jobs
   failed/    failed jobs
   log/       stdout+stderr per job
+  .add.lock
+  .add.high-water
 ```
 
 A job file holds one field per line:
@@ -179,8 +201,16 @@ ended=1793128550195
 exit=0
 ```
 
-**Claiming** uses `create_new` as the lock and rename as the commit: a runner creates a file in
-`running/` by renaming from `queue/`. The rename is atomic on POSIX filesystems.
+**Adding** reserves an ID under a stable queue lock and syncs the reservation before
+publishing a complete record without replacing any existing file. An interrupted add can
+leave a gap in the numbering. If the record was published but the caller did not receive
+its ID, inspect the queue before retrying. Fresh queues use owner-only directories and
+new enqueue records and state files use owner-only permissions. Migration does not change
+existing permissions.
+
+**Claiming** renames the pending record into `running/` under the same queue lock.
+A lease can lead to a retry; it cannot guarantee that a command's external side effects
+happen only once.
 
 **Leases** expire after `--lease` seconds. A runner renews its job's lease every `lease/3` seconds
 while the job runs. If a runner dies, its lease expires and another runner reclaims the job.
@@ -192,7 +222,7 @@ while the job runs. If a runner dies, its lease expires and another runner recla
 
 - **0** — success (or no jobs to run)
 - **1** — a `run` that saw at least one job fail
-- **2** — usage error, or `--dir` names a directory that is not a queue
+- **2** — usage, I/O or queue bookkeeping error
 
 ## Signals
 
@@ -203,7 +233,7 @@ every `lease/3` seconds to keep long-running jobs alive. This is the documented 
 ## Known limits
 
 - The listing is one `read_dir` per sweep (not inotify).
-- NFS "with care" means the `create_new` lock semantics of the filesystem.
+- Use a local filesystem with advisory locks, hard links, atomic rename and directory sync.
 - `process.run()` blocks without being interrupted by signals; the lease is the safety net.
 
 ## Tests
