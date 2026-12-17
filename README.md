@@ -148,6 +148,9 @@ $ ./jobq ls --dir /tmp/myq --state failed
 5 failed 0 3 1793128550210 1793128550213 ["sh", "-c", "exit 3"]
 ```
 
+`run` exits 1 if any command fails, including a command that cannot start. It exits 2
+with a diagnostic when it cannot read or update the queue, manage a log, or poll a child.
+
 ## The queue on disk
 
 The queue is a directory with five subdirectories:
