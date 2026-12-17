@@ -35,9 +35,6 @@ error read_err = {not_found, denied, utf8, io}
 /// Job read error row.
 error job_err = {not_found, denied, utf8, io, parse}
 
-/// Claim error row.
-error claim_err = {not_found, denied, io, parse}
-
 /// A queue operation failed at the given path.
 error record_err = {Record(str, str)}
 
@@ -317,26 +314,14 @@ fn split_quoted(line: str) -> List[str] {
     result
 }
 
-/// Claim a job by renaming it from queue/ to running/.
-/// Parses the file BEFORE the rename; if parse fails, the file stays in queue/
-/// and the error is returned. Returns the filename if successful, empty string
-/// if no job was claimed.
-pub fn claim_job(dir: str) -> str ! claim_err {
-    let names = fs.read_dir(pending_path(dir)) else List[str]()
+/// Claim the first available job, leaving malformed records in place.
+pub fn claim_job(dir: str) -> str ! record_err {
+    let pending = pending_path(dir)
+    let names = fs.read_dir(pending) else |e| { return Record(pending, "{e}") }
     for name in names {
-        let path = dir + "/" + PENDING + "/" + name
-        // Parse BEFORE the rename — malformed files stay where they are
-        read_job(path) else |e| match e {
-            parse => { continue },
-            not_found => { continue },
-            denied => { return denied },
-            utf8 => { continue },
-            io => { continue },
+        if claim_listed_job(dir, name)? {
+            return name
         }
-        let from = dir + "/" + PENDING + "/" + name
-        let to = dir + "/running/" + name
-        fs.move_file(from, to) else |_| { continue }
-        return name
     }
     ""
 }

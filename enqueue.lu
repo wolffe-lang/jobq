@@ -176,7 +176,11 @@ fn queue_layout(dir: str) -> () ! transaction_err {
 }
 
 /// Initialize private durable queue state, or refuse a legacy layout.
-pub fn queue_init(dir: str) -> () ! transaction_err {
+pub fn queue_init(path: str) -> () ! transaction_err {
+    var dir = path
+    while dir.len > 1 && dir.ends_with("/") {
+        dir = dir[0..dir.len - 1]
+    }
     if path_present(dir + "/queue")? {
         return QueueError(
             "{dir}: legacy queue; stop and remove old versions, then run jobq migrate OLD NEW",
