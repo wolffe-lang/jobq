@@ -1,0 +1,162 @@
+//! check: run(exit=0)
+
+use std.fs
+
+const MIGRATION: str = "/.add.migration"
+
+/// Canonicalize only the parent so an absent destination is still usable.
+fn migration_path(path: str) -> str ! transaction_err {
+    var cleaned = path
+    while cleaned.len > 1 && cleaned.ends_with("/") {
+        cleaned = cleaned[0..cleaned.len - 1]
+    }
+    let i = cleaned.rfind("/") else 0 - 1
+    let name = cleaned[i + 1..]
+    if name == "" || name == "." || name == ".." || cleaned.contains("\n") {
+        return QueueError("{path}: expected a named queue path")
+    }
+    let parent = path_parent(cleaned)
+    let resolved = fs.realpath(parent) else |e| { return QueueError("{parent}: {e}") }
+    if resolved == "/" {
+        return "/" + name
+    }
+    return resolved + "/" + name
+}
+
+fn require_directory(path: str) -> fs.Info ! transaction_err {
+    let info = fs.lstat(path) else |e| { return QueueError("{path}: {e}") }
+    if info.kind != 1 {
+        return QueueError("{path}: expected a directory")
+    }
+    info
+}
+
+fn require_idle(dir: str) -> () ! transaction_err {
+    let _ = require_directory(dir + "/running")?
+    let names = fs.read_dir(dir + "/running") else |e| { return QueueError("{dir}/running: {e}") }
+    if names.len > 0 {
+        return QueueError("{dir}: jobs are still recorded in running/; the queue must be idle")
+    }
+}
+
+fn check_migration_dirs(dir: str, pending: str) -> () ! transaction_err {
+    for sub in [pending, "done", "failed", "log"] {
+        let _ = require_directory(dir + "/" + sub)?
+    }
+    require_idle(dir)?
+}
+
+fn record_migration(dir: str, expected: str) -> () ! transaction_err {
+    let marker = dir + MIGRATION
+    if path_present(marker)? {
+        let text = fs.read_text(marker) else |e| { return QueueError("{marker}: {e}") }
+        if text != expected {
+            return QueueError(
+                "{dir}: contains a different migration; retry with its original paths",
+            )
+        }
+        // The previous process may have stopped after rename but before syncing the root.
+        sync_dir(dir)?
+        return
+    }
+    let stage = marker + ".tmp"
+    write_stage(stage, expected)?
+    rename_atomic(stage, marker)?
+    sync_dir(dir)?
+}
+
+fn relocate_locked(old: str, dest: str, intent: str) -> () ! transaction_err {
+    if path_present(dest)? {
+        return QueueError("{dest}: destination exists")
+    }
+    check_migration_dirs(old, "queue")?
+    if path_present(pending_path(old))? {
+        return QueueError("{old}: contains both legacy and versioned pending directories")
+    }
+    record_migration(old, intent)?
+    if path_present(dest)? {
+        return QueueError("{dest}: destination exists")
+    }
+    // One filesystem rename relocates every job, log and state entry together.
+    rename_atomic(old, dest)?
+}
+
+fn finish_migration(old: str, dest: str, intent: str) -> () ! transaction_err {
+    let stage = dest + MIGRATION
+    let actual = fs.read_text(stage) else {
+        return QueueError("{dest}: destination exists and is not a resume of this migration")
+    }
+    if actual != intent {
+        return QueueError("{dest}: destination exists and belongs to a different migration")
+    }
+    let op = path_parent(old)
+    let dp = path_parent(dest)
+    sync_dir(op)?
+    if dp != op {
+        sync_dir(dp)?
+    }
+    let legacy = dest + "/queue"
+    let current = pending_path(dest)
+    if path_present(legacy)? {
+        if path_present(current)? {
+            return QueueError("{dest}: contains both legacy and versioned pending directories")
+        }
+        check_migration_dirs(dest, "queue")?
+        seed_counter(dest, "queue")?
+        rename_atomic(legacy, current)?
+    } else {
+        let _ = require_directory(current)?
+        // The migration already completed; do not examine live runners or reseed its counter.
+        if !path_present(dest + HIGH_WATER)? {
+            check_migration_dirs(dest, PENDING)?
+            seed_counter(dest, PENDING)?
+        }
+    }
+    sync_dir(dest)?
+}
+
+/// Migrate an idle legacy queue to an unused destination on the same filesystem.
+/// With the same paths, finish an interrupted move without renumbering any jobs.
+pub fn migrate_queue(from: str, to: str) -> () ! transaction_err {
+    let old = migration_path(from)?
+    let dest = migration_path(to)?
+    if old == dest || dest.starts_with(old + "/") {
+        return QueueError("{dest}: destination must be outside the old queue")
+    }
+    let intent = "{old}\n{dest}\n"
+    if path_present(old)? {
+        if path_present(dest)? {
+            return QueueError("{dest}: destination exists")
+        }
+        let src_info = require_directory(old)?
+        let dst_parent = require_directory(path_parent(dest))?
+        if src_info.dev != dst_parent.dev {
+            return QueueError("{old} -> {dest}: different filesystems; migration does not copy")
+        }
+        require_idle(old)?
+        let f = acquire_queue_lock(old)?
+        relocate_locked(old, dest, intent) else |QueueError(msg)| {
+            close_queue_lock(take f, old) else |_| {}
+            return QueueError(msg)
+        }
+        finish_migration(old, dest, intent) else |QueueError(msg)| {
+            close_queue_lock(take f, dest) else |_| {}
+            return QueueError(msg)
+        }
+        close_queue_lock(take f, dest)?
+        return
+    }
+    let _ = require_directory(dest)?
+    let actual = fs.read_text(dest + MIGRATION) else {
+        return QueueError("{dest}: destination exists and is not a resume of this migration")
+    }
+    if actual != intent {
+        return QueueError("{dest}: destination exists and belongs to a different migration")
+    }
+    let f = acquire_queue_lock(dest)?
+    finish_migration(old, dest, intent) else |QueueError(msg)| {
+        close_queue_lock(take f, dest) else |_| {}
+        return QueueError(msg)
+    }
+    close_queue_lock(take f, dest)?
+}
