@@ -27,7 +27,7 @@ fn fixture_dir(label: str) -> str ! {io} {
 /// Build a minimal job file in a directory.
 fn write_test_job(dir: str, id: int, cmd: List[str]) -> () ! {not_found, denied, io} {
     let name = "{id:0>6}" + "-" + "{id}" + ".job"
-    let path = pending_path(dir) + "/" + name
+    let path = dir + "/queue/" + name
     var b = strbuf.new()
     strbuf.push_str(mut b, "id=" + "{id}" + "\n")
     strbuf.push_str(mut b, "cmd=" + json_encode(cmd) + "\n")
@@ -108,7 +108,7 @@ fn check_retry(dir: str) -> !int {
     (mut cmd).push("test")
     write_test_job(dir, 1, cmd) else |_| { return 1 }
     // Move to failed/
-    let from = pending_path(dir) + "/000001-1.job"
+    let from = dir + "/queue/000001-1.job"
     let to = dir + "/failed/000001-1.job"
     fs.move_file(from, to) else |_| { return 1 }
     // Retry
@@ -118,7 +118,7 @@ fn check_retry(dir: str) -> !int {
         return 1
     }
     // Check it's back in queue/
-    let names = fs.read_dir(pending_path(dir)) else List[str]()
+    let names = fs.read_dir(dir + "/queue") else List[str]()
     if names.len != 1 {
         print("FAIL: retry — queue has {names.len} files")
         return 1
@@ -242,7 +242,7 @@ fn check_round_trip(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write a job file with all fields
     let name = "000001-1.job"
-    let path = pending_path(dir) + "/" + name
+    let path = dir + "/queue/" + name
     var b = strbuf.new()
     strbuf.push_str(mut b, "id=1\n")
     strbuf.push_str(mut b, "cmd=[\"echo\", \"hello\"]\n")
@@ -320,7 +320,7 @@ fn test_claim_rejects_malformed() -> !int {
 fn check_claim_rejects_malformed(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write a malformed job file
-    fs.write_text(pending_path(dir) + "/000001-1.job", "this is not valid\n") else |_| { return 1 }
+    fs.write_text(dir + "/queue/000001-1.job", "this is not valid\n") else |_| { return 1 }
     // Write a valid job file
     let cmd = List[str]()
     (mut cmd).push("echo")
@@ -337,7 +337,7 @@ fn check_claim_rejects_malformed(dir: str) -> !int {
         return 1
     }
     // Check the malformed file is still in queue/
-    let queue_names = fs.read_dir(pending_path(dir)) else List[str]()
+    let queue_names = fs.read_dir(dir + "/queue") else List[str]()
     if queue_names.len != 1 {
         print("FAIL: claim_rejects_malformed — queue has {queue_names.len} files")
         return 1

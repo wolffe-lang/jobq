@@ -276,7 +276,7 @@ if [ "$FAILED" -eq 1 ]; then
         PENDING=$("$JOBQ" ls --dir "$DIR" --state pending | wc -l)
         if [ "$PENDING" -eq 1 ]; then
             # Check tries=0
-            PENDING_FILE=$(ls "$DIR/queue-v2/"*.job | head -1)
+            PENDING_FILE=$(ls "$DIR/queue/"*.job | head -1)
             if grep -q "tries=0" "$PENDING_FILE"; then
                 pass "F1"
             else
@@ -317,7 +317,7 @@ echo "=== M1: Malformed job ==="
 DIR="m1"
 "$JOBQ" init "$DIR"
 # Write a malformed job file
-echo "this is not a valid job file" > "$DIR/queue-v2/000001-1.job"
+echo "this is not a valid job file" > "$DIR/queue/000001-1.job"
 # Add a valid job
 "$JOBQ" add --dir "$DIR" -- echo "valid" > /dev/null
 # Run — the malformed job should be skipped, the valid one should run
@@ -325,7 +325,7 @@ RUNNER_STDERR=$("$JOBQ" run --dir "$DIR" -j 1 2>&1 >/dev/null) || true
 DONE=$("$JOBQ" ls --dir "$DIR" --state done | wc -l)
 if [ "$DONE" -ge 1 ]; then
     # Check the malformed file is still in queue/
-    if [ -f "$DIR/queue-v2/000001-1.job" ]; then
+    if [ -f "$DIR/queue/000001-1.job" ]; then
         # Check the runner printed the malformed line on stderr
         if echo "$RUNNER_STDERR" | grep -q "malformed"; then
             pass "M1"
@@ -460,7 +460,7 @@ if [ "$FAILED" -eq 2 ]; then
     PENDING=$("$JOBQ" ls --dir "$DIR" --state pending | wc -l)
     FAILED=$("$JOBQ" ls --dir "$DIR" --state failed | wc -l)
     if [ "$PENDING" -eq 1 ] && [ "$FAILED" -eq 1 ]; then
-        PENDING_FILE=$(ls "$DIR/queue-v2/"*.job | head -1)
+        PENDING_FILE=$(ls "$DIR/queue/"*.job | head -1)
         if grep -q "tries=0" "$PENDING_FILE"; then
             pass "L3"
         else

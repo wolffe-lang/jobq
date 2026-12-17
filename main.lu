@@ -33,7 +33,6 @@ fn usage() -> !int {
     print("")
     print("Commands:")
     print("  init DIR                  Create the queue layout")
-    print("  migrate OLD NEW           Move an idle legacy queue to a new path")
     print("  add [--dir D] -- CMD...   Add a job (args after --)")
     print("  add [--dir D] -f FILE     Add one job per line of FILE")
     print("  run [--dir D] [-j N]      Run jobs with N workers")
@@ -253,23 +252,11 @@ fn parse_file(args: List[str]) -> (str, bool) {
 
 /// Initialize the queue directory layout.
 fn cmd_init(dir: str) -> !int {
-    queue_init(dir) else |QueueError(msg)| {
-        eprint("jobq: init: {msg}")
+    queue_init(dir) else |_| {
+        print("jobq: cannot create queue directory: " + dir)
         return 2
     }
     print("jobq: initialized " + dir)
-    0
-}
-
-/// Explain the legacy hazard before doing anything to the queue.
-fn cmd_migrate(old: str, new: str) -> !int {
-    print("jobq: stop and remove old versions before migrating; use the new version with NEW")
-    print("jobq: old add -f prints \"added 0 jobs\" and reports exit 0 even when it queues nothing")
-    migrate_queue(old, new) else |QueueError(msg)| {
-        eprint("jobq: migrate: {msg}")
-        return 2
-    }
-    print("jobq: migrated {old} to {new}")
     0
 }
 
@@ -279,8 +266,8 @@ fn cmd_add(dir: str, cmd_args: List[str]) -> !int {
         print("jobq: no command specified")
         return 2
     }
-    let id = create_job(dir, cmd_args) else |QueueError(msg)| {
-        eprint("jobq: cannot create job: {msg}")
+    let id = create_job(dir, cmd_args) else |_| {
+        print("jobq: cannot create job")
         return 2
     }
     print(id)
@@ -289,8 +276,8 @@ fn cmd_add(dir: str, cmd_args: List[str]) -> !int {
 
 /// Add jobs from a file.
 fn cmd_add_file(dir: str, file: str) -> !int {
-    let count = add_from_file(dir, file) else |QueueError(msg)| {
-        eprint("jobq: cannot add jobs: {msg}")
+    let count = add_from_file(dir, file) else |err| {
+        eprint("jobq: {file}: cannot add jobs: {err}")
         return 2
     }
     print("jobq: added {count} jobs")
@@ -427,7 +414,7 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
                 0
             }
             if pending_names.len == 0 && running.len < max_jobs && result < 2 {
-                let path = pending_path(dir)
+                let path = dir + "/queue"
                 pending_names = fs.read_dir(path) else |e| {
                     eprint("jobq: list queue: {path}: {e}")
                     result = 2
@@ -648,13 +635,6 @@ fn main() -> !int {
             return 2
         }
         return cmd_init(args[1])
-    }
-    if args[0] == "migrate" {
-        if args.len != 3 {
-            eprint("usage: jobq migrate OLD NEW")
-            return 2
-        }
-        return cmd_migrate(args[1], args[2])
     }
     if args[0] == "add" {
         let (opts, cmd_args) = split_add_args(args[1..])
