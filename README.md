@@ -208,9 +208,12 @@ its ID, inspect the queue before retrying. Fresh queues use owner-only directori
 new enqueue records and state files use owner-only permissions. Migration does not change
 existing permissions.
 
-**Claiming** renames the pending record into `running/` under the same queue lock.
-A lease can lead to a retry; it cannot guarantee that a command's external side effects
-happen only once.
+**Claiming** writes a complete lease and owner before renaming the pending record into
+`running/` under the queue lock. A stopped runner’s unleased record can be recovered.
+If a terminal result is already recorded, recovery finishes its move without running the
+command again. A malformed running record stops recovery with a diagnostic and is left
+for inspection. An expired lease still cannot guarantee that a command’s external side
+effects happen only once.
 
 **Leases** expire after `--lease` seconds. A runner renews its job's lease every `lease/3` seconds
 while the job runs. If a runner dies, its lease expires and another runner reclaims the job.
