@@ -210,9 +210,10 @@ existing permissions.
 
 **Claiming** writes a complete lease and owner before renaming the pending record into
 `running/` under the queue lock. A stopped runner’s unleased record can be recovered.
-If a terminal result is already recorded, recovery finishes its move without running the
-command again. A malformed running record stops recovery with a diagnostic and is left
-for inspection. An expired lease still cannot guarantee that a command’s external side
+If the result is recorded but its move to `done/` or `failed/` is blocked, `run` exits 2
+and names the blocked destination. The terminal record stays in `running/`; clear the
+storage problem and run the queue again to file it without rerunning the command.
+A malformed running record stops recovery with a diagnostic and is left for inspection. An expired lease still cannot guarantee that a command’s external side
 effects happen only once.
 
 **Leases** expire after `--lease` seconds. A runner renews its job's lease every `lease/3` seconds
