@@ -580,7 +580,7 @@ fn cmd_stats(dir: str) -> !int {
 fn main() -> !int {
     let args = env.args()
     if args.len == 0 {
-        usage()
+        let _ = usage()
         return 2
     }
     if args[0] == "--version" {
