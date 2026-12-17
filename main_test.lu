@@ -3,9 +3,26 @@
 //! Black-box tests for jobq: CLI surface, quoting, claim semantics,
 //! retry, stats, and concurrent runners.
 
+use std.env
 use std.fs
 use std.strbuf
 use std.time
+
+/// Reserve an owned child of the configured scratch directory.
+fn fixture_dir(label: str) -> str ! {io} {
+    let configured = env.get("TMPDIR") else ""
+    let parent = if configured == "" { "." } else { configured }
+    let stem = parent + "/jobq-{label}-{env.pid()}-{time.unix_ms()}"
+    for i in 0..32 {
+        let dir = stem + "-{i}"
+        fs.create_dir(dir) else |err| match err {
+            exists => { continue },
+            _ => { return io },
+        }
+        return dir
+    }
+    return io
+}
 
 /// Build a minimal job file in a directory.
 fn write_test_job(dir: str, id: int, cmd: List[str]) -> () ! {not_found, denied, io} {
@@ -21,7 +38,13 @@ fn write_test_job(dir: str, id: int, cmd: List[str]) -> () ! {not_found, denied,
 
 /// Test that two in-process claimers over a temp directory never claim the same job.
 fn test_claim_exclusivity() -> !int {
-    let dir = "/tmp/jobq-test-claim-" + "{time.unix_ms()}"
+    let dir = fixture_dir("claim") else { return 1 }
+    let status = check_claim_exclusivity(dir) else { 1 }
+    fs.remove_dir_all(dir) else |_| { return 1 }
+    status
+}
+
+fn check_claim_exclusivity(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write 10 jobs
     var i = 1
@@ -71,7 +94,13 @@ fn test_claim_exclusivity() -> !int {
 
 /// Test that retry moves a failed job back to the queue.
 fn test_retry() -> !int {
-    let dir = "/tmp/jobq-test-retry-" + "{time.unix_ms()}"
+    let dir = fixture_dir("retry") else { return 1 }
+    let status = check_retry(dir) else { 1 }
+    fs.remove_dir_all(dir) else |_| { return 1 }
+    status
+}
+
+fn check_retry(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write a job and move it to failed/
     let cmd = List[str]()
@@ -100,7 +129,13 @@ fn test_retry() -> !int {
 
 /// Test that stats computes correctly.
 fn test_stats() -> !int {
-    let dir = "/tmp/jobq-test-stats-" + "{time.unix_ms()}"
+    let dir = fixture_dir("stats") else { return 1 }
+    let status = check_stats(dir) else { 1 }
+    fs.remove_dir_all(dir) else |_| { return 1 }
+    status
+}
+
+fn check_stats(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write 3 jobs in queue/
     var i = 1
@@ -197,7 +232,13 @@ fn test_quoting() -> !int {
 
 /// Test that a job file can be written and read back with all fields equal.
 fn test_round_trip() -> !int {
-    let dir = "/tmp/jobq-test-roundtrip-" + "{time.unix_ms()}"
+    let dir = fixture_dir("roundtrip") else { return 1 }
+    let status = check_round_trip(dir) else { 1 }
+    fs.remove_dir_all(dir) else |_| { return 1 }
+    status
+}
+
+fn check_round_trip(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write a job file with all fields
     let name = "000001-1.job"
@@ -270,7 +311,13 @@ fn test_round_trip() -> !int {
 
 /// Test that claim_job rejects malformed files (they stay in queue/).
 fn test_claim_rejects_malformed() -> !int {
-    let dir = "/tmp/jobq-test-claim-malformed-" + "{time.unix_ms()}"
+    let dir = fixture_dir("claim-malformed") else { return 1 }
+    let status = check_claim_rejects_malformed(dir) else { 1 }
+    fs.remove_dir_all(dir) else |_| { return 1 }
+    status
+}
+
+fn check_claim_rejects_malformed(dir: str) -> !int {
     queue_init(dir) else |_| { return 1 }
     // Write a malformed job file
     fs.write_text(dir + "/queue/000001-1.job", "this is not valid\n") else |_| { return 1 }
