@@ -252,8 +252,8 @@ fn parse_file(args: List[str]) -> (str, bool) {
 
 /// Initialize the queue directory layout.
 fn cmd_init(dir: str) -> !int {
-    queue_init(dir) else |_| {
-        print("jobq: cannot create queue directory: " + dir)
+    queue_init(dir) else |QueueError(msg)| {
+        eprint("jobq: init: {msg}")
         return 2
     }
     print("jobq: initialized " + dir)
@@ -266,8 +266,8 @@ fn cmd_add(dir: str, cmd_args: List[str]) -> !int {
         print("jobq: no command specified")
         return 2
     }
-    let id = create_job(dir, cmd_args) else |_| {
-        print("jobq: cannot create job")
+    let id = create_job(dir, cmd_args) else |QueueError(msg)| {
+        eprint("jobq: cannot create job: {msg}")
         return 2
     }
     print(id)
@@ -276,8 +276,8 @@ fn cmd_add(dir: str, cmd_args: List[str]) -> !int {
 
 /// Add jobs from a file.
 fn cmd_add_file(dir: str, file: str) -> !int {
-    let count = add_from_file(dir, file) else |err| {
-        eprint("jobq: {file}: cannot add jobs: {err}")
+    let count = add_from_file(dir, file) else |QueueError(msg)| {
+        eprint("jobq: cannot add jobs: {msg}")
         return 2
     }
     print("jobq: added {count} jobs")
@@ -414,7 +414,7 @@ fn cmd_run(dir: str, jobs: int, lease: int, max_tries: int, follow: bool, once: 
                 0
             }
             if pending_names.len == 0 && running.len < max_jobs && result < 2 {
-                let path = dir + "/queue"
+                let path = pending_path(dir)
                 pending_names = fs.read_dir(path) else |e| {
                     eprint("jobq: list queue: {path}: {e}")
                     result = 2

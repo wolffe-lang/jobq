@@ -15,7 +15,7 @@
 //!   exit=<code>
 //!
 //! The queue is a directory:
-//!   DIR/queue/   — pending jobs
+//!   DIR/queue-v2/   — pending jobs
 //!   DIR/running/ — claimed jobs
 //!   DIR/done/    — completed jobs
 //!   DIR/failed/  — failed jobs
@@ -31,9 +31,6 @@ error fs_err = {not_found, denied, io}
 
 /// Common read error row.
 error read_err = {not_found, denied, utf8, io}
-
-/// Batch input must be UTF-8 with no NUL bytes.
-error batch_err = {not_found, denied, utf8, io, invalid}
 
 /// Job read error row.
 error job_err = {not_found, denied, utf8, io, parse}
@@ -58,70 +55,11 @@ pub struct Job {
     exit: int,
 }
 
-/// Check that a directory has the queue layout (queue/ and running/ must exist).
+/// Check that a directory has the versioned queue layout.
 pub fn queue_check(dir: str) -> bool {
-    let queue = fs.read_dir(dir + "/queue") else |_| { return false }
-    let running = fs.read_dir(dir + "/running") else |_| { return false }
-    true
-}
-
-/// Create the queue directory layout.
-pub fn queue_init(dir: str) -> () ! fs_err {
-    fs.create_dir_all(dir + "/queue")?
-    fs.create_dir_all(dir + "/running")?
-    fs.create_dir_all(dir + "/done")?
-    fs.create_dir_all(dir + "/failed")?
-    fs.create_dir_all(dir + "/log")?
-}
-
-/// The next sequence number, from the highest existing file plus one.
-/// Scans all four directories.
-pub fn next_id(dir: str) -> int ! read_err {
-    var max = 0
-    for sub in ["queue", "running", "done", "failed"] {
-        let path = dir + "/" + sub
-        let names = fs.read_dir(path) else List[str]()
-        for name in names {
-            // filename is NNNNNN-N.job, extract the last number before .job
-            let dot = name.find(".") else 0 - 1
-            if dot > 0 {
-                let prefix = name[0..dot]
-                // prefix is "000001-1", extract the part after the dash
-                let dash = prefix.find("-") else 0 - 1
-                if dash > 0 {
-                    let id_str = prefix[dash + 1..]
-                    let n = id_str.to_int() else 0
-                    if n > max {
-                        max = n
-                    }
-                }
-            }
-        }
-    }
-    max + 1
-}
-
-/// Create a new job file with `create_new`. Retries with the next id on `exists`.
-/// Returns the job id string.
-pub fn create_job(dir: str, cmd: List[str]) -> str ! fs_err {
-    var id = next_id(dir) else 1
-    var attempts = 0
-    while attempts < 16 {
-        let name = "{id:0>6}" + "-" + "{id}" + ".job"
-        let path = dir + "/queue/" + name
-        let content = build_job_text("{id}", cmd)
-        fs.write_text(path, content) else |e| match e {
-            not_found => { return not_found },
-            denied => { return denied },
-            io => {
-                // create_new raises exists as io in some cases; retry with next id
-                id = id + 1
-                attempts = attempts + 1
-            },
-        }
-        return "{id}"
-    }
-    return "{id}"
+    queue_layout(dir) else { return false }
+    let info = fs.lstat(dir + "/running") else { return false }
+    info.kind == 1
 }
 
 /// Render a Job struct to its file text.
@@ -274,11 +212,11 @@ pub fn read_job(path: str) -> Job ! job_err {
 pub fn list_jobs(dir: str, state: str) -> List[(str, str, int, int, int, int, str)] ! read_err {
     var result = List[(str, str, int, int, int, int, str)]()
     let subs = if state.len == 0 {
-        ["queue", "running", "done", "failed"]
+        [PENDING, "running", "done", "failed"]
     } else if state == "all" {
-        ["queue", "running", "done", "failed"]
-    } else if state == "pending" {
-        ["queue"]
+        [PENDING, "running", "done", "failed"]
+    } else if state == "pending" || state == "queue" {
+        [PENDING]
     } else {
         [state]
     }
@@ -289,7 +227,7 @@ pub fn list_jobs(dir: str, state: str) -> List[(str, str, int, int, int, int, st
             let job_path = path + "/" + name
             let job = read_job(job_path) else |_| { continue }
             let cmd_text = json_encode(job.cmd)
-            let state_name = if sub == "queue" { "pending" } else { sub }
+            let state_name = if sub == PENDING { "pending" } else { sub }
             (mut result).push(
                 (job.id, state_name, job.tries, job.exit, job.started, job.ended, cmd_text),
             )
@@ -300,7 +238,7 @@ pub fn list_jobs(dir: str, state: str) -> List[(str, str, int, int, int, int, st
 
 /// Show a job by id. Searches all directories.
 pub fn show_job(dir: str, id: str) -> (str, str) ! job_err {
-    for sub in ["queue", "running", "done", "failed"] {
+    for sub in [PENDING, "running", "done", "failed"] {
         let path = dir + "/" + sub
         let names = fs.read_dir(path) else List[str]()
         for name in names {
@@ -319,10 +257,11 @@ pub fn show_job(dir: str, id: str) -> (str, str) ! job_err {
 
 /// Add jobs from a file, one per line. Each line is split by whitespace
 /// with single and double quotes honored.
-pub fn add_from_file(dir: str, file: str) -> int ! batch_err {
-    let content = fs.read_text(file)?
+pub fn add_from_file(dir: str, file: str) -> int ! transaction_err {
+    queue_layout(dir)?
+    let content = fs.read_text(file) else |e| { return QueueError("{file}: {e}") }
     if has_nul(content) {
-        return invalid
+        return QueueError("{file}: command contains a NUL byte")
     }
     let lines = content.lines()
     var count = 0
@@ -333,7 +272,9 @@ pub fn add_from_file(dir: str, file: str) -> int ! batch_err {
         }
         let args = split_quoted(trimmed)
         if args.len > 0 {
-            create_job(dir, args) else |_| { continue }
+            let _ = create_job(dir, args) else |QueueError(msg)| {
+                return QueueError("{file}: stopped after queuing {count} jobs: {msg}")
+            }
             count = count + 1
         }
     }
@@ -381,9 +322,9 @@ fn split_quoted(line: str) -> List[str] {
 /// and the error is returned. Returns the filename if successful, empty string
 /// if no job was claimed.
 pub fn claim_job(dir: str) -> str ! claim_err {
-    let names = fs.read_dir(dir + "/queue") else List[str]()
+    let names = fs.read_dir(pending_path(dir)) else List[str]()
     for name in names {
-        let path = dir + "/queue/" + name
+        let path = dir + "/" + PENDING + "/" + name
         // Parse BEFORE the rename — malformed files stay where they are
         read_job(path) else |e| match e {
             parse => { continue },
@@ -392,7 +333,7 @@ pub fn claim_job(dir: str) -> str ! claim_err {
             utf8 => { continue },
             io => { continue },
         }
-        let from = dir + "/queue/" + name
+        let from = dir + "/" + PENDING + "/" + name
         let to = dir + "/running/" + name
         fs.move_file(from, to) else |_| { continue }
         return name
@@ -402,7 +343,17 @@ pub fn claim_job(dir: str) -> str ! claim_err {
 
 /// Claim one pre-listed job. A competing runner may have moved it first.
 pub fn claim_listed_job(dir: str, name: str) -> bool ! record_err {
-    let from = dir + "/queue/" + name
+    let f = acquire_queue_lock(dir) else |QueueError(msg)| { return Record(dir + LOCK_NAME, msg) }
+    let claimed = claim_locked(dir, name) else |Record(path, msg)| {
+        close_queue_lock(take f, dir) else |_| {}
+        return Record(path, msg)
+    }
+    close_queue_lock(take f, dir) else |QueueError(msg)| { return Record(dir + LOCK_NAME, msg) }
+    claimed
+}
+
+fn claim_locked(dir: str, name: str) -> bool ! record_err {
+    let from = dir + "/" + PENDING + "/" + name
     let to = dir + "/running/" + name
     let _ = read_job(from) else |e| match e {
         parse => { eprint("jobq: queue/" + name + ": malformed (line 1)"); return false },
@@ -456,7 +407,7 @@ pub fn reclaim_expired(dir: str, max_tries: int) -> int ! record_err {
                 job.runner = ""
                 job.lease = 0
                 job.started = 0
-                let to = dir + "/queue/" + name
+                let to = dir + "/" + PENDING + "/" + name
                 fs.write_text(to, render_job(job)) else |e| { return Record(to, "{e}") }
                 fs.remove(path) else |e| match e {
                     not_found => {},
@@ -515,7 +466,7 @@ pub fn renew_lease(dir: str, name: str, new_lease: int) -> () ! record_err {
 /// Move a failed job back to the queue with tries reset.
 pub fn retry_job(dir: str, name: str) -> () ! fs_err {
     let from = dir + "/failed/" + name
-    let to = dir + "/queue/" + name
+    let to = dir + "/" + PENDING + "/" + name
     // Read the job to reset tries
     var job = read_job(from) else |_| { return }
     job.tries = 0
@@ -557,13 +508,13 @@ pub fn compute_stats(dir: str) -> Stats ! read_err {
     var done = 0
     var failed = 0
     var durations = List[int]()
-    for sub in ["queue", "running", "done", "failed"] {
+    for sub in [PENDING, "running", "done", "failed"] {
         let path = dir + "/" + sub
         let names = fs.read_dir(path) else List[str]()
         for name in names {
             let job_path = path + "/" + name
             let job = read_job(job_path) else |_| { continue }
-            if sub == "queue" {
+            if sub == PENDING {
                 pending = pending + 1
             } else if sub == "running" {
                 running = running + 1
