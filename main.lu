@@ -219,19 +219,20 @@ fn parse_failed(args: List[str]) -> (bool, List[str]) {
     (failed, rest)
 }
 
-/// Find the `--` separator and return the args after it.
-/// Returns empty list if no `--` is found.
-fn args_after_sep(args: List[str]) -> List[str] {
-    var result = List[str]()
-    var after = false
-    for a in args {
-        if after {
-            (mut result).push(a)
-        } else if a == "--" {
-            after = true
+/// Separate enqueue options from the command and its literal arguments.
+fn split_add_args(args: List[str]) -> (List[str], List[str]) {
+    var i = 0
+    while i < args.len {
+        if args[i] == "--" {
+            return (args[0..i], args[i + 1..])
         }
+        // A separator in the value of --dir or -f is not an option.
+        if args[i] == "--dir" || args[i] == "-f" {
+            i = i + 1
+        }
+        i = i + 1
     }
-    result
+    (copy args, List[str]())
 }
 
 /// Check if `-f` is in args and return the file path.
@@ -275,8 +276,8 @@ fn cmd_add(dir: str, cmd_args: List[str]) -> !int {
 
 /// Add jobs from a file.
 fn cmd_add_file(dir: str, file: str) -> !int {
-    let count = add_from_file(dir, file) else |_| {
-        print("jobq: cannot read file: " + file)
+    let count = add_from_file(dir, file) else |err| {
+        eprint("jobq: {file}: cannot add jobs: {err}")
         return 2
     }
     print("jobq: added {count} jobs")
@@ -578,7 +579,17 @@ fn cmd_stats(dir: str) -> !int {
 }
 
 fn main() -> !int {
-    let args = env.args()
+    let raw_args = env.args_bytes()
+    var args = List[str]()
+    var i = 1
+    while i < raw_args.len {
+        let arg = str_from_utf8(raw_args[i]) else |_| {
+            eprint("jobq: argument {i}: not UTF-8")
+            return 2
+        }
+        (mut args).push(arg)
+        i = i + 1
+    }
     if args.len == 0 {
         let _ = usage()
         return 2
@@ -598,7 +609,8 @@ fn main() -> !int {
         return cmd_init(args[1])
     }
     if args[0] == "add" {
-        let (dir, rest) = parse_dir(args[1..])
+        let (opts, cmd_args) = split_add_args(args[1..])
+        let (dir, rest) = parse_dir(opts)
         if has_help(rest) {
             return usage()
         }
@@ -606,7 +618,6 @@ fn main() -> !int {
         if has_file {
             return cmd_add_file(dir, file)
         }
-        let cmd_args = args_after_sep(rest)
         return cmd_add(dir, cmd_args)
     }
     if args[0] == "run" {

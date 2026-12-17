@@ -22,6 +22,7 @@
 //!   DIR/log/     — stdout+stderr per job
 
 use std.fs
+use std.json
 use std.strbuf
 use std.time
 
@@ -30,6 +31,9 @@ error fs_err = {not_found, denied, io}
 
 /// Common read error row.
 error read_err = {not_found, denied, utf8, io}
+
+/// Batch input must be UTF-8 with no NUL bytes.
+error batch_err = {not_found, denied, utf8, io, invalid}
 
 /// Job read error row.
 error job_err = {not_found, denied, utf8, io, parse}
@@ -165,7 +169,7 @@ fn json_encode(args: List[str]) -> str {
             strbuf.push_str(mut b, ", ")
         }
         strbuf.push_str(mut b, "\"")
-        strbuf.push_str(mut b, json_escape(args[i]))
+        strbuf.push_str(mut b, json.escape(args[i]))
         strbuf.push_str(mut b, "\"")
         i = i + 1
     }
@@ -173,106 +177,29 @@ fn json_encode(args: List[str]) -> str {
     strbuf.to_str(b)
 }
 
-/// Escape a string for JSON.
-fn json_escape(s: str) -> str {
-    var b = strbuf.new()
-    var i = 0
-    while i < s.len {
-        let c = s[i..i + 1]
-        if c == "\"" {
-            strbuf.push_str(mut b, "\\\"")
-        } else if c == "\\" {
-            strbuf.push_str(mut b, "\\\\")
-        } else if c == "\n" {
-            strbuf.push_str(mut b, "\\n")
-        } else if c == "\r" {
-            strbuf.push_str(mut b, "\\r")
-        } else if c == "\t" {
-            strbuf.push_str(mut b, "\\t")
-        } else {
-            strbuf.push_str(mut b, c)
+/// OS argument strings cannot contain a NUL byte.
+fn has_nul(s: str) -> bool {
+    for b in s.bytes() {
+        if b as int == 0 {
+            return true
         }
-        i = i + 1
     }
-    strbuf.to_str(b)
+    false
 }
 
-/// Parse a JSON array of strings from a string.
+/// A job command is a complete JSON array of NUL-free strings.
 fn json_decode(s: str) -> List[str] ! {parse} {
+    let value = json.parse(s) else |_| { return parse }
+    let items = json.as_arr(value) else |_| { return parse }
     var result = List[str]()
-    let trimmed = s.trim()
-    if !trimmed.starts_with("[") {
-        return parse
-    }
-    if !trimmed.ends_with("]") {
-        return parse
-    }
-    let inner = trimmed[1..trimmed.len - 1]
-    var rest = inner
-    while rest.len > 0 {
-        let stripped = rest.trim_start()
-        if stripped.len == 0 {
-            break
-        }
-        if stripped[0..1] == "\"" {
-            let val = extract_json_string(stripped) else { return parse }
-            (mut result).push(val)
-            // advance past the string: find the closing quote in the rest
-            let after_open = stripped[1..]
-            let close_pos = after_open.find("\"") else { return parse }
-            rest = after_open[close_pos + 1..]
-        } else {
+    for item in items {
+        let arg = json.as_str(item) else |_| { return parse }
+        if has_nul(arg) {
             return parse
         }
-        // skip comma and whitespace
-        let trimmed_rest = rest.trim_start()
-        if trimmed_rest.len > 0 && trimmed_rest[0..1] == "," {
-            rest = trimmed_rest[1..]
-        } else {
-            break
-        }
+        (mut result).push(arg)
     }
     result
-}
-
-/// Extract a JSON string from the start of `s`, which must start with `"`.
-fn extract_json_string(s: str) -> str ! {parse} {
-    if s.len < 1 || s[0..1] != "\"" {
-        return parse
-    }
-    var b = strbuf.new()
-    var i = 1
-    while i < s.len {
-        let c = s[i..i + 1]
-        if c == "\"" {
-            return strbuf.to_str(b)
-        }
-        if c == "\\" {
-            if i + 1 < s.len {
-                let esc = s[i + 1..i + 2]
-                if esc == "\"" {
-                    strbuf.push_str(mut b, "\"")
-                } else if esc == "\\" {
-                    strbuf.push_str(mut b, "\\")
-                } else if esc == "n" {
-                    strbuf.push_str(mut b, "\n")
-                } else if esc == "r" {
-                    strbuf.push_str(mut b, "\r")
-                } else if esc == "t" {
-                    strbuf.push_str(mut b, "\t")
-                } else {
-                    strbuf.push_str(mut b, esc)
-                }
-                i = i + 2
-            } else {
-                return parse
-            }
-        } else {
-            strbuf.push_str(mut b, c)
-            i = i + 1
-        }
-    }
-    return parse
 }
 
 /// Read and parse a job file.
@@ -389,8 +316,11 @@ pub fn show_job(dir: str, id: str) -> (str, str) ! job_err {
 
 /// Add jobs from a file, one per line. Each line is split by whitespace
 /// with single and double quotes honored.
-pub fn add_from_file(dir: str, file: str) -> int ! read_err {
+pub fn add_from_file(dir: str, file: str) -> int ! batch_err {
     let content = fs.read_text(file)?
+    if has_nul(content) {
+        return invalid
+    }
     let lines = content.lines()
     var count = 0
     for line in lines {
@@ -407,63 +337,37 @@ pub fn add_from_file(dir: str, file: str) -> int ! read_err {
     count
 }
 
-/// Split a line by whitespace, honoring single and double quotes.
+/// Delimiters are ASCII, so all slice endpoints lie at UTF-8 boundaries.
 fn split_quoted(line: str) -> List[str] {
+    let raw = line.bytes()
     var result = List[str]()
     var i = 0
-    while i < line.len {
-        // skip whitespace
-        while i < line.len {
-            let c = line[i..i + 1]
-            if c != " " && c != "\t" {
-                break
-            }
+    while i < raw.len {
+        let b = raw[i] as int
+        if b == 32 || b == 9 {
             i = i + 1
+            continue
         }
-        if i >= line.len {
-            break
-        }
-        let c = line[i..i + 1]
-        if c == "\"" {
-            // double-quoted word
+        if b == 34 || b == 39 {
             i = i + 1
-            var b = strbuf.new()
-            while i < line.len {
-                let ch = line[i..i + 1]
-                if ch == "\"" {
-                    i = i + 1
-                    break
-                }
-                strbuf.push_str(mut b, ch)
+            let start = i
+            while i < raw.len && raw[i] as int != b {
                 i = i + 1
             }
-            (mut result).push(strbuf.to_str(b))
-        } else if c == "'" {
-            // single-quoted word
-            i = i + 1
-            var b = strbuf.new()
-            while i < line.len {
-                let ch = line[i..i + 1]
-                if ch == "'" {
-                    i = i + 1
-                    break
-                }
-                strbuf.push_str(mut b, ch)
+            (mut result).push(line[start..i])
+            if i < raw.len {
                 i = i + 1
             }
-            (mut result).push(strbuf.to_str(b))
         } else {
-            // unquoted word
-            var b = strbuf.new()
-            while i < line.len {
-                let ch = line[i..i + 1]
-                if ch == " " || ch == "\t" {
+            let start = i
+            while i < raw.len {
+                let next = raw[i] as int
+                if next == 32 || next == 9 {
                     break
                 }
-                strbuf.push_str(mut b, ch)
                 i = i + 1
             }
-            (mut result).push(strbuf.to_str(b))
+            (mut result).push(line[start..i])
         }
     }
     result
